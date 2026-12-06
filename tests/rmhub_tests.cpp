@@ -429,6 +429,14 @@ private slots:
         QTest::keyClick(window, Qt::Key_1);
         QCOMPARE(window->property("mode").toInt(), 0);
 
+        // Connection modal opens on G and closes on Escape
+        auto *loginModal = item(window->contentItem(), "loginDialog");
+        QVERIFY(loginModal);
+        QTest::keyClick(window, Qt::Key_G);
+        QTRY_VERIFY(loginModal->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!loginModal->property("opened").toBool());
+
         // Upload shortcut U invokes injected FilePicker
         QTest::keyClick(window, Qt::Key_U);
         QCOMPARE(picker.uploadCalls, 1);

@@ -24,8 +24,9 @@ ApplicationWindow {
     property int mode: 0
     property real previewZoom: 1.0
     property bool helpVisible: false
-    readonly property bool typing: searchField.activeFocus || loginDialog.opened
-                                   || folderDialog.opened || codeDialog.opened || deleteDialog.opened
+    readonly property bool anyModalOpen: loginDialog.opened || folderDialog.opened
+                                         || codeDialog.opened || deleteDialog.opened
+    readonly property bool typing: searchField.activeFocus || anyModalOpen
 
     readonly property color chromeBg: theme.light
         ? Qt.darker(theme.background, 1.04)
@@ -84,6 +85,16 @@ ApplicationWindow {
     // Keyboard shortcuts
     Shortcut { sequence: "?"; enabled: !win.typing; onActivated: win.helpVisible = !win.helpVisible }
     Shortcut { sequence: "Escape"; enabled: win.helpVisible; onActivated: win.helpVisible = false }
+    Shortcut {
+        sequence: "Escape"
+        enabled: win.anyModalOpen
+        onActivated: {
+            loginDialog.close()
+            folderDialog.close()
+            codeDialog.close()
+            deleteDialog.close()
+        }
+    }
     Shortcut { sequence: "Q"; enabled: !win.typing && !win.helpVisible; onActivated: Qt.quit() }
     Shortcut { sequence: "Ctrl+Q"; onActivated: Qt.quit() }
     Shortcut { sequence: "1"; enabled: !win.typing && !win.helpVisible; onActivated: win.mode = 0 }
@@ -200,7 +211,7 @@ ApplicationWindow {
                         icon: win.icons.refresh
                         key: "R"
                         compact: true
-                        enabled: backend.streamUrl !== "" && !backend.streamLoading
+                        enabled: backend.streamUrl !== "" && (!backend.streamLoading || backend.liveMirror)
                         onClicked: backend.refreshStream()
                     }
 
@@ -928,74 +939,76 @@ ApplicationWindow {
         }
     }
 
-    // Connection / Login dialog
-    Dialog {
+    // Connection / Login modal
+    ModalDialog {
         id: loginDialog
         objectName: "loginDialog"
-        anchors.centerIn: Overlay.overlay
-        modal: true
         title: qsTr("Connect to rmfakecloud")
-        Material.roundedScale: theme.radius
-        background: Rectangle {
-            color: theme.background
-            border.color: win.hairline
-            radius: Math.max(6, theme.radius)
-        }
-        standardButtons: Dialog.Ok | Dialog.Cancel
+        cardWidth: 440
+        LayoutMirroring.enabled: win.rightToLeft
+        LayoutMirroring.childrenInherit: true
 
-        onOpened: {
+        function submit() {
+            backend.login(serverField.text, userField.text, passField.text, streamField.text)
+            close()
+        }
+
+        onAboutToShow: {
             serverField.text = backend.serverUrl
             userField.text = backend.username
             passField.text = ""
             streamField.text = backend.streamUrl
-            if (serverField.text === "")
-                serverField.forceActiveFocus()
-            else if (userField.text === "")
-                userField.forceActiveFocus()
-            else if (!backend.authenticated)
-                passField.forceActiveFocus()
-            else
-                streamField.forceActiveFocus()
         }
 
-        onAccepted: backend.login(serverField.text, userField.text, passField.text, streamField.text)
+        onOpenedChanged: {
+            if (!opened)
+                return
+            Qt.callLater(function() {
+                if (serverField.text === "")
+                    serverField.focusInput()
+                else if (userField.text === "")
+                    userField.focusInput()
+                else if (!backend.authenticated)
+                    passField.focusInput()
+                else
+                    streamField.focusInput()
+            })
+        }
 
-        ColumnLayout {
-            spacing: 12
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
+        FormField {
+            id: serverField
+            label: qsTr("Server URL")
+            placeholderText: "https://cloud.example.ts.net:8443"
+            input.KeyNavigation.tab: userField.input
+            onAccepted: userField.focusInput()
+        }
 
-            TextField {
-                id: serverField
-                Layout.preferredWidth: 380
-                placeholderText: qsTr("Server URL (e.g. https://cloud.example.ts.net:8443)")
-                onAccepted: userField.forceActiveFocus()
-            }
+        FormField {
+            id: userField
+            label: qsTr("Username")
+            input.KeyNavigation.tab: passField.input
+            onAccepted: passField.focusInput()
+        }
 
-            TextField {
-                id: userField
-                Layout.preferredWidth: 380
-                placeholderText: qsTr("Username")
-                onAccepted: passField.forceActiveFocus()
-            }
+        FormField {
+            id: passField
+            label: qsTr("Password")
+            placeholderText: backend.authenticated
+                ? qsTr("Leave blank to keep current session")
+                : ""
+            echoMode: TextInput.Password
+            input.KeyNavigation.tab: streamField.input
+            onAccepted: loginDialog.submit()
+        }
 
-            TextField {
-                id: passField
-                Layout.preferredWidth: 380
-                placeholderText: backend.authenticated
-                    ? qsTr("Password (leave blank to keep current session)")
-                    : qsTr("Password")
-                echoMode: TextInput.Password
-                onAccepted: loginDialog.accept()
-            }
+        FormField {
+            id: streamField
+            label: qsTr("goMarkableStream URL (optional)")
+            placeholderText: "https://10.11.99.1:2001"
+            onAccepted: loginDialog.submit()
+        }
 
-            TextField {
-                id: streamField
-                Layout.preferredWidth: 380
-                placeholderText: qsTr("Optional goMarkableStream URL (e.g. https://10.11.99.1:2001)")
-                onAccepted: loginDialog.accept()
-            }
-
+        footer: [
             BarButton {
                 visible: backend.authenticated
                 text: qsTr("Sign Out")
@@ -1004,112 +1017,146 @@ ApplicationWindow {
                     backend.logout()
                     loginDialog.close()
                 }
+            },
+            Item { Layout.fillWidth: true },
+            BarButton {
+                text: qsTr("Cancel")
+                onClicked: loginDialog.close()
+            },
+            BarButton {
+                text: backend.authenticated ? qsTr("Save") : qsTr("Connect")
+                primary: true
+                onClicked: loginDialog.submit()
             }
-        }
+        ]
     }
 
-    // New folder dialog
-    Dialog {
+    // New folder modal
+    ModalDialog {
         id: folderDialog
         objectName: "folderDialog"
-        anchors.centerIn: Overlay.overlay
-        modal: true
         title: qsTr("New Folder")
-        Material.roundedScale: theme.radius
-        background: Rectangle {
-            color: theme.background
-            border.color: win.hairline
-            radius: Math.max(6, theme.radius)
+        cardWidth: 380
+        LayoutMirroring.enabled: win.rightToLeft
+        LayoutMirroring.childrenInherit: true
+
+        function submit() {
+            if (folderField.text.trim() === "")
+                return
+            backend.createFolder(folderField.text)
+            close()
         }
-        standardButtons: Dialog.Ok | Dialog.Cancel
-        onOpened: { folderField.text = ""; folderField.forceActiveFocus() }
-        onAccepted: if (folderField.text.trim() !== "") backend.createFolder(folderField.text)
 
-        ColumnLayout {
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
+        onAboutToShow: folderField.text = ""
+        onOpenedChanged: {
+            if (opened)
+                Qt.callLater(function() { folderField.focusInput() })
+        }
 
-            TextField {
-                id: folderField
-                Layout.preferredWidth: 320
-                placeholderText: qsTr("Folder name")
-                onAccepted: folderDialog.accept()
+        FormField {
+            id: folderField
+            label: qsTr("Folder name")
+            onAccepted: folderDialog.submit()
+        }
+
+        footer: [
+            Item { Layout.fillWidth: true },
+            BarButton {
+                text: qsTr("Cancel")
+                onClicked: folderDialog.close()
+            },
+            BarButton {
+                text: qsTr("Create")
+                primary: true
+                enabled: folderField.text.trim() !== ""
+                onClicked: folderDialog.submit()
             }
-        }
+        ]
     }
 
-    // Pairing code dialog
-    Dialog {
+    // Pairing code modal
+    ModalDialog {
         id: codeDialog
         objectName: "codeDialog"
-        anchors.centerIn: Overlay.overlay
-        modal: true
         title: qsTr("Device Pairing Code")
-        Material.roundedScale: theme.radius
-        background: Rectangle {
-            color: theme.background
-            border.color: win.hairline
-            radius: Math.max(6, theme.radius)
+        cardWidth: 380
+        LayoutMirroring.enabled: win.rightToLeft
+        LayoutMirroring.childrenInherit: true
+
+        Label {
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            color: Qt.alpha(theme.foreground, 0.78)
+            font.pixelSize: 13
+            text: qsTr("Enter this one-time code on your tablet or rmapi client:")
         }
-        standardButtons: Dialog.Close
 
-        ColumnLayout {
-            spacing: 12
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
-
-            Label {
-                Layout.preferredWidth: 320
-                wrapMode: Text.Wrap
-                text: qsTr("Enter this one-time code on your tablet or rmapi client:")
-            }
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: 64
+            radius: Math.min(6, theme.radius > 0 ? theme.radius : 4)
+            color: Qt.alpha(theme.foreground, 0.05)
+            border.width: 1
+            border.color: win.hairline
 
             Label {
-                Layout.alignment: Qt.AlignHCenter
+                anchors.centerIn: parent
                 font.pixelSize: 28
                 font.bold: true
                 font.family: "monospace"
                 color: theme.accent
                 text: backend.pairingCode !== "" ? backend.pairingCode : "…"
             }
+        }
 
+        footer: [
             BarButton {
-                Layout.alignment: Qt.AlignHCenter
                 text: qsTr("Copy Code")
                 icon: win.icons.copy
                 enabled: backend.pairingCode !== ""
                 primary: true
                 onClicked: backend.copyPairingCode()
+            },
+            Item { Layout.fillWidth: true },
+            BarButton {
+                text: qsTr("Close")
+                onClicked: codeDialog.close()
             }
-        }
+        ]
     }
 
-    // Delete confirmation dialog
-    Dialog {
+    // Delete confirmation modal
+    ModalDialog {
         id: deleteDialog
         objectName: "deleteDialog"
-        anchors.centerIn: Overlay.overlay
-        modal: true
         title: qsTr("Delete item?")
-        Material.roundedScale: theme.radius
-        background: Rectangle {
-            color: theme.background
-            border.color: win.hairline
-            radius: Math.max(6, theme.radius)
+        cardWidth: 380
+        LayoutMirroring.enabled: win.rightToLeft
+        LayoutMirroring.childrenInherit: true
+
+        Label {
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            color: Qt.alpha(theme.foreground, 0.82)
+            font.pixelSize: 13
+            text: qsTr("Remove \"%1\" from your rmfakecloud library?").arg(backend.selectedItem.name || "")
         }
-        standardButtons: Dialog.Ok | Dialog.Cancel
-        onAccepted: backend.deleteSelected()
 
-        ColumnLayout {
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
-
-            Label {
-                Layout.preferredWidth: 320
-                wrapMode: Text.Wrap
-                text: qsTr("Remove \"%1\" from your rmfakecloud library?").arg(backend.selectedItem.name || "")
+        footer: [
+            Item { Layout.fillWidth: true },
+            BarButton {
+                text: qsTr("Cancel")
+                onClicked: deleteDialog.close()
+            },
+            BarButton {
+                text: qsTr("Delete")
+                primary: true
+                onClicked: {
+                    backend.deleteSelected()
+                    deleteDialog.close()
+                }
             }
-        }
+        ]
     }
 
     // Grouped keyboard shortcuts overlay
@@ -1117,6 +1164,7 @@ ApplicationWindow {
         id: help
         objectName: "help"
         anchors.fill: parent
+        z: 30
         visible: win.helpVisible
         onDismissed: win.helpVisible = false
         LayoutMirroring.enabled: win.rightToLeft
