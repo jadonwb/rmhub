@@ -1,8 +1,6 @@
 #pragma once
 
-#include <QDateTime>
 #include <QHash>
-#include <QImage>
 #include <QObject>
 #include <QTemporaryDir>
 #include <QUrl>
@@ -12,6 +10,8 @@
 
 class FilePicker;
 class QNetworkAccessManager;
+class QNetworkReply;
+class QProcess;
 class QTimer;
 
 struct CloudNode {
@@ -41,6 +41,12 @@ class Backend : public QObject {
     Q_PROPERTY(bool canGoUp READ canGoUp NOTIFY listChanged)
     Q_PROPERTY(QString searchQuery READ searchQuery WRITE setSearchQuery NOTIFY listChanged)
     Q_PROPERTY(int totalDocuments READ totalDocuments NOTIFY listChanged)
+
+    // In-app PDF / EPUB / Notebook page preview
+    Q_PROPERTY(QUrl previewImageUrl READ previewImageUrl NOTIFY previewChanged)
+    Q_PROPERTY(int previewPage READ previewPage NOTIFY previewChanged)
+    Q_PROPERTY(int previewPageCount READ previewPageCount NOTIFY previewChanged)
+    Q_PROPERTY(bool previewLoading READ previewLoading NOTIFY previewChanged)
 
     Q_PROPERTY(QString pairingCode READ pairingCode NOTIFY pairingCodeChanged)
     Q_PROPERTY(QUrl streamImageUrl READ streamImageUrl NOTIFY streamChanged)
@@ -77,6 +83,11 @@ public:
     void setSearchQuery(const QString &query);
     int totalDocuments() const { return m_totalDocuments; }
 
+    QUrl previewImageUrl() const { return m_previewImageUrl; }
+    int previewPage() const { return m_previewPage; }
+    int previewPageCount() const { return m_previewPageCount; }
+    bool previewLoading() const { return m_previewLoading; }
+
     QString pairingCode() const { return m_pairingCode; }
     QUrl streamImageUrl() const { return m_streamImageUrl; }
     bool liveMirror() const { return m_liveMirror; }
@@ -97,18 +108,19 @@ public:
     Q_INVOKABLE void createFolder(const QString &name);
     Q_INVOKABLE void uploadFileDialog();
     Q_INVOKABLE void uploadFile(const QString &path);
+    Q_INVOKABLE void uploadUrls(const QList<QUrl> &urls);
     Q_INVOKABLE void downloadSelectedDialog();
-    Q_INVOKABLE void downloadDocument(const QString &docId, const QString &destPath, bool launchSketch = false);
-    Q_INVOKABLE void annotateSelectedInSketch();
+    Q_INVOKABLE void downloadDocument(const QString &docId, const QString &destPath);
     Q_INVOKABLE void deleteSelected();
+    Q_INVOKABLE void previewNextPage();
+    Q_INVOKABLE void previewPrevPage();
     Q_INVOKABLE void requestPairingCode();
     Q_INVOKABLE void copyPairingCode();
     Q_INVOKABLE void refreshStream();
     Q_INVOKABLE void copyStreamImage();
-    Q_INVOKABLE void annotateStreamInSketch();
     Q_INVOKABLE void clearError();
 
-    // Populates sample non-personal items for demo screenshots when RMHUB_DEMO=1.
+    // Populates sample non-personal items + preview for demo screenshots when RMHUB_DEMO=1.
     void loadDemoData();
 
 signals:
@@ -117,6 +129,7 @@ signals:
     void busyChanged();
     void listChanged();
     void selectionChanged();
+    void previewChanged();
     void pairingCodeChanged();
     void streamChanged();
     void statusChanged();
@@ -125,8 +138,12 @@ signals:
 private:
     QString normalizedUrl(const QString &raw) const;
     QUrl apiUrl(const QString &path) const;
+    QString sessionFilePath() const;
     void loadConfig();
     void saveConfig() const;
+    void loadSession();
+    void saveSession() const;
+    void clearSession() const;
     void beginBusy();
     void endBusy();
     void setStatus(const QString &text);
@@ -134,7 +151,12 @@ private:
     void rebuildVisibleList();
     void parseDocumentTree(const QByteArray &json);
     void updateLiveTimer();
-    void launchSketchWithFile(const QString &filePath);
+
+    // Document preview pipeline
+    void triggerPreviewForSelection();
+    void cancelPreview();
+    void loadPreviewPdf(const QString &docId, const QString &pdfPath);
+    void renderPreviewPage(const QString &docId, const QString &pdfPath, int page);
 
     QString m_configDir;
     FilePicker *m_picker = nullptr;
@@ -145,6 +167,7 @@ private:
     QString m_username;
     QString m_authToken;
     bool m_authenticated = false;
+    bool m_demoMode = false;
     int m_busyCount = 0;
 
     QHash<QString, CloudNode> m_nodes;
@@ -158,7 +181,20 @@ private:
     QString m_pendingDownloadDocId;
     QString m_pairingCode;
 
+    // Cached preview state
     QTemporaryDir m_tempDir;
+    QString m_previewDocId;
+    QUrl m_previewImageUrl;
+    int m_previewPage = 1;
+    int m_previewPageCount = 0;
+    bool m_previewLoading = false;
+    QHash<QString, QString> m_previewPdfCache; // docId -> local PDF path
+    QHash<QString, int> m_previewPageCounts;   // docId -> page count
+    QHash<QString, QString> m_previewPngCache; // "docId:page" -> local PNG path
+    QNetworkReply *m_previewReply = nullptr;
+    QProcess *m_previewProc = nullptr;
+
+    // Live mirror state
     QUrl m_streamImageUrl;
     QString m_streamLocalPath;
     int m_streamFrameSeq = 0;

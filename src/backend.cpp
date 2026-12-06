@@ -8,13 +8,16 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QHttpMultiPart>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPainter>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QSslError>
 #include <QStandardPaths>
@@ -70,7 +73,7 @@ Backend::Backend(const QString &configDir, FilePicker *picker, QObject *parent)
         if (url.isLocalFile() && !m_pendingDownloadDocId.isEmpty()) {
             const QString docId = m_pendingDownloadDocId;
             m_pendingDownloadDocId.clear();
-            downloadDocument(docId, url.toLocalFile(), false);
+            downloadDocument(docId, url.toLocalFile());
         }
     });
     connect(m_picker, &FilePicker::failed, this, [this](const QString &msg) {
@@ -78,9 +81,12 @@ Backend::Backend(const QString &configDir, FilePicker *picker, QObject *parent)
     });
 
     loadConfig();
+    loadSession();
 }
 
-Backend::~Backend() = default;
+Backend::~Backend() {
+    cancelPreview();
+}
 
 QString Backend::normalizedUrl(const QString &raw) const {
     QString s = raw.trimmed();
@@ -91,6 +97,10 @@ QString Backend::normalizedUrl(const QString &raw) const {
 
 QUrl Backend::apiUrl(const QString &path) const {
     return QUrl(normalizedUrl(m_serverUrl) + path);
+}
+
+QString Backend::sessionFilePath() const {
+    return QDir(m_configDir).filePath(QStringLiteral("session"));
 }
 
 void Backend::loadConfig() {
@@ -121,6 +131,42 @@ void Backend::saveConfig() const {
     obj.insert(QStringLiteral("username"), m_username);
     file.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
     file.commit();
+}
+
+void Backend::loadSession() {
+    if (m_serverUrl.isEmpty())
+        return;
+    QFile file(sessionFilePath());
+    if (!file.open(QIODevice::ReadOnly))
+        return;
+    const QString token = QString::fromUtf8(file.readAll()).trimmed();
+    if (token.isEmpty())
+        return;
+    m_authToken = token;
+    m_authenticated = true;
+    emit authChanged();
+    QTimer::singleShot(0, this, [this] {
+        if (m_authenticated && !m_demoMode)
+            refresh();
+    });
+}
+
+void Backend::saveSession() const {
+    if (m_authToken.isEmpty())
+        return;
+    QDir().mkpath(m_configDir);
+    const QString path = sessionFilePath();
+    QSaveFile file(path);
+    file.setDirectWriteFallback(false);
+    if (!file.open(QIODevice::WriteOnly))
+        return;
+    file.write(m_authToken.toUtf8());
+    if (file.commit())
+        QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+}
+
+void Backend::clearSession() const {
+    QFile::remove(sessionFilePath());
 }
 
 void Backend::setServerUrl(const QString &url) {
@@ -156,6 +202,7 @@ void Backend::setSelectedIndex(int index) {
         return;
     m_selectedIndex = clamped;
     emit selectionChanged();
+    triggerPreviewForSelection();
 }
 
 QVariantMap Backend::selectedItem() const {
@@ -241,6 +288,17 @@ void Backend::login(const QString &serverUrl, const QString &username,
     clearError();
     const QString cleanServer = normalizedUrl(serverUrl);
     const QString cleanUser = username.trimmed();
+    const QString cleanStream = normalizedUrl(streamUrl);
+
+    // Allow updating just the stream URL when already authenticated and password is left blank.
+    if (m_authenticated && password.isEmpty() && cleanServer == m_serverUrl && cleanUser == m_username) {
+        m_streamUrl = cleanStream;
+        saveConfig();
+        emit configChanged();
+        setStatus(tr("Saved connection settings"));
+        return;
+    }
+
     if (cleanServer.isEmpty() || cleanUser.isEmpty() || password.isEmpty()) {
         setError(tr("Enter server URL, username, and password."));
         return;
@@ -248,7 +306,7 @@ void Backend::login(const QString &serverUrl, const QString &username,
 
     m_serverUrl = cleanServer;
     m_username = cleanUser;
-    m_streamUrl = normalizedUrl(streamUrl);
+    m_streamUrl = cleanStream;
     saveConfig();
     emit configChanged();
 
@@ -277,6 +335,7 @@ void Backend::login(const QString &serverUrl, const QString &username,
 
         m_authToken = QString::fromUtf8(payload).trimmed();
         m_authenticated = true;
+        saveSession();
         emit authChanged();
         setStatus(tr("Connected to %1").arg(m_serverUrl));
         refresh();
@@ -285,28 +344,35 @@ void Backend::login(const QString &serverUrl, const QString &username,
 
 void Backend::logout() {
     clearError();
-    if (!m_serverUrl.isEmpty() && m_authenticated) {
+    cancelPreview();
+    if (!m_serverUrl.isEmpty() && m_authenticated && !m_demoMode) {
         QNetworkRequest req(apiUrl(QStringLiteral("/ui/api/logout")));
         if (!m_authToken.isEmpty())
             req.setRawHeader("Cookie", QByteArray(".Authrmfakecloud=") + m_authToken.toUtf8());
         QNetworkReply *reply = m_nam->get(req);
         connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
     }
+    clearSession();
     m_authToken.clear();
     m_authenticated = false;
     m_nodes.clear();
     m_rootIds.clear();
     m_folderStack.clear();
     m_pairingCode.clear();
+    m_previewDocId.clear();
+    m_previewImageUrl = QUrl();
+    m_previewPage = 1;
+    m_previewPageCount = 0;
     m_totalDocuments = 0;
     rebuildVisibleList();
     emit authChanged();
     emit pairingCodeChanged();
+    emit previewChanged();
     setStatus(tr("Signed out"));
 }
 
 void Backend::refresh() {
-    if (!m_authenticated || m_serverUrl.isEmpty())
+    if (!m_authenticated || m_serverUrl.isEmpty() || m_demoMode)
         return;
     clearError();
 
@@ -325,6 +391,8 @@ void Backend::refresh() {
         reply->deleteLater();
 
         if (code == 401) {
+            clearSession();
+            m_authToken.clear();
             m_authenticated = false;
             emit authChanged();
             setError(tr("Session expired. Sign in again."));
@@ -378,7 +446,6 @@ void Backend::parseDocumentTree(const QByteArray &json) {
 
     walk(entries, QString(), m_rootIds);
 
-    // Drop stale folders from breadcrumb if deleted remotely.
     while (!m_folderStack.isEmpty() && !m_nodes.contains(m_folderStack.last()))
         m_folderStack.removeLast();
 
@@ -421,6 +488,221 @@ void Backend::rebuildVisibleList() {
 
     emit listChanged();
     emit selectionChanged();
+    triggerPreviewForSelection();
+}
+
+void Backend::cancelPreview() {
+    if (m_previewReply) {
+        m_previewReply->disconnect(this);
+        m_previewReply->abort();
+        m_previewReply->deleteLater();
+        m_previewReply = nullptr;
+    }
+    if (m_previewProc) {
+        m_previewProc->disconnect(this);
+        m_previewProc->kill();
+        m_previewProc->deleteLater();
+        m_previewProc = nullptr;
+    }
+    if (m_previewLoading) {
+        m_previewLoading = false;
+        emit previewChanged();
+    }
+}
+
+void Backend::triggerPreviewForSelection() {
+    const QVariantMap item = selectedItem();
+    if (item.isEmpty() || item.value(QStringLiteral("isFolder")).toBool()) {
+        cancelPreview();
+        m_previewDocId.clear();
+        m_previewImageUrl = QUrl();
+        m_previewPage = 1;
+        m_previewPageCount = 0;
+        emit previewChanged();
+        return;
+    }
+
+    const QString docId = item.value(QStringLiteral("id")).toString();
+    if (docId == m_previewDocId && (!m_previewImageUrl.isEmpty() || m_previewLoading))
+        return;
+
+    cancelPreview();
+    m_previewDocId = docId;
+    m_previewPage = 1;
+    m_previewImageUrl = QUrl();
+    m_previewPageCount = m_previewPageCounts.value(docId, 0);
+
+    if (m_demoMode) {
+        const QString cacheKey = docId + QStringLiteral(":1");
+        if (m_previewPngCache.contains(cacheKey)) {
+            m_previewImageUrl = QUrl::fromLocalFile(m_previewPngCache.value(cacheKey));
+            m_previewPageCount = qMax(1, m_previewPageCount);
+        }
+        emit previewChanged();
+        return;
+    }
+
+    if (m_previewPdfCache.contains(docId)) {
+        loadPreviewPdf(docId, m_previewPdfCache.value(docId));
+        return;
+    }
+
+    if (!m_authenticated || m_serverUrl.isEmpty()) {
+        emit previewChanged();
+        return;
+    }
+
+    m_previewLoading = true;
+    emit previewChanged();
+
+    QUrl url = apiUrl(QStringLiteral("/ui/api/documents/") + docId);
+    QUrlQuery q;
+    q.addQueryItem(QStringLiteral("type"), QStringLiteral("pdf"));
+    url.setQuery(q);
+
+    QNetworkRequest req(url);
+    if (!m_authToken.isEmpty())
+        req.setRawHeader("Cookie", QByteArray(".Authrmfakecloud=") + m_authToken.toUtf8());
+
+    QNetworkReply *reply = m_nam->get(req);
+    m_previewReply = reply;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, docId] {
+        if (m_previewReply == reply)
+            m_previewReply = nullptr;
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray data = reply->readAll();
+        const QNetworkReply::NetworkError err = reply->error();
+        reply->deleteLater();
+
+        if (m_previewDocId != docId)
+            return;
+
+        if (err != QNetworkReply::NoError || code >= 400 || data.isEmpty()) {
+            m_previewLoading = false;
+            emit previewChanged();
+            return;
+        }
+
+        const QString pdfPath = m_tempDir.filePath(QStringLiteral("doc-%1.pdf").arg(docId));
+        QSaveFile out(pdfPath);
+        out.setDirectWriteFallback(false);
+        if (!out.open(QIODevice::WriteOnly) || out.write(data) != data.size() || !out.commit()) {
+            m_previewLoading = false;
+            emit previewChanged();
+            return;
+        }
+
+        m_previewPdfCache.insert(docId, pdfPath);
+        loadPreviewPdf(docId, pdfPath);
+    });
+}
+
+void Backend::loadPreviewPdf(const QString &docId, const QString &pdfPath) {
+    if (QStandardPaths::findExecutable(QStringLiteral("pdftoppm")).isEmpty()) {
+        m_previewLoading = false;
+        emit previewChanged();
+        return;
+    }
+
+    int pages = m_previewPageCounts.value(docId, 0);
+    if (pages <= 0) {
+        pages = 1;
+        if (!QStandardPaths::findExecutable(QStringLiteral("pdfinfo")).isEmpty()) {
+            QProcess infoProc;
+            infoProc.start(QStringLiteral("pdfinfo"), {pdfPath});
+            if (infoProc.waitForFinished(3000) && infoProc.exitCode() == 0) {
+                const QString out = QString::fromUtf8(infoProc.readAllStandardOutput());
+                const QRegularExpression re(QStringLiteral("Pages:\\s+(\\d+)"));
+                const auto match = re.match(out);
+                if (match.hasMatch())
+                    pages = qMax(1, match.captured(1).toInt());
+            }
+        }
+        m_previewPageCounts.insert(docId, pages);
+    }
+
+    m_previewPageCount = pages;
+    renderPreviewPage(docId, pdfPath, m_previewPage);
+}
+
+void Backend::renderPreviewPage(const QString &docId, const QString &pdfPath, int page) {
+    const int clamped = qBound(1, page, qMax(1, m_previewPageCount));
+    m_previewPage = clamped;
+
+    const QString cacheKey = docId + QStringLiteral(":") + QString::number(clamped);
+    if (m_previewPngCache.contains(cacheKey)) {
+        m_previewImageUrl = QUrl::fromLocalFile(m_previewPngCache.value(cacheKey));
+        m_previewLoading = false;
+        emit previewChanged();
+        return;
+    }
+
+    if (m_previewProc) {
+        m_previewProc->disconnect(this);
+        m_previewProc->kill();
+        m_previewProc->deleteLater();
+        m_previewProc = nullptr;
+    }
+
+    m_previewLoading = true;
+    emit previewChanged();
+
+    auto *proc = new QProcess(this);
+    m_previewProc = proc;
+    const QString prefix = m_tempDir.filePath(QStringLiteral("preview-%1-p%2").arg(docId).arg(clamped));
+    const QStringList args = {
+        QStringLiteral("-png"),
+        QStringLiteral("-r"), QStringLiteral("140"),
+        QStringLiteral("-f"), QString::number(clamped),
+        QStringLiteral("-l"), QString::number(clamped),
+        QStringLiteral("-singlefile"),
+        pdfPath,
+        prefix,
+    };
+
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, proc, docId, clamped, cacheKey, prefix](int exitCode, QProcess::ExitStatus status) {
+                if (m_previewProc == proc)
+                    m_previewProc = nullptr;
+                proc->deleteLater();
+                if (m_previewDocId != docId)
+                    return;
+
+                m_previewLoading = false;
+                const QString pngPath = prefix + QStringLiteral(".png");
+                if (status == QProcess::NormalExit && exitCode == 0 && QFileInfo::exists(pngPath)) {
+                    m_previewPngCache.insert(cacheKey, pngPath);
+                    if (m_previewPage == clamped)
+                        m_previewImageUrl = QUrl::fromLocalFile(pngPath);
+                }
+                emit previewChanged();
+            });
+
+    proc->start(QStringLiteral("pdftoppm"), args);
+}
+
+void Backend::previewNextPage() {
+    if (m_previewDocId.isEmpty() || m_previewPage >= m_previewPageCount)
+        return;
+    if (m_demoMode) {
+        ++m_previewPage;
+        emit previewChanged();
+        return;
+    }
+    if (m_previewPdfCache.contains(m_previewDocId))
+        renderPreviewPage(m_previewDocId, m_previewPdfCache.value(m_previewDocId), m_previewPage + 1);
+}
+
+void Backend::previewPrevPage() {
+    if (m_previewDocId.isEmpty() || m_previewPage <= 1)
+        return;
+    if (m_demoMode) {
+        --m_previewPage;
+        emit previewChanged();
+        return;
+    }
+    if (m_previewPdfCache.contains(m_previewDocId))
+        renderPreviewPage(m_previewDocId, m_previewPdfCache.value(m_previewDocId), m_previewPage - 1);
 }
 
 void Backend::openItem(int index) {
@@ -434,7 +716,6 @@ void Backend::openItem(int index) {
         rebuildVisibleList();
     } else {
         setSelectedIndex(index);
-        downloadSelectedDialog();
     }
 }
 
@@ -486,6 +767,26 @@ void Backend::uploadFileDialog() {
         return;
     }
     m_picker->pickUploadFile();
+}
+
+void Backend::uploadUrls(const QList<QUrl> &urls) {
+    clearError();
+    if (!m_authenticated) {
+        setError(tr("Sign in first."));
+        return;
+    }
+    int accepted = 0;
+    for (const QUrl &url : urls) {
+        const QString local = url.isLocalFile() ? url.toLocalFile() : url.toString();
+        const QFileInfo info(local);
+        const QString ext = info.suffix().toLower();
+        if (info.isFile() && (ext == QStringLiteral("pdf") || ext == QStringLiteral("epub"))) {
+            uploadFile(info.absoluteFilePath());
+            ++accepted;
+        }
+    }
+    if (accepted == 0)
+        setError(tr("Drop PDF or EPUB files to upload."));
 }
 
 void Backend::uploadFile(const QString &path) {
@@ -560,7 +861,7 @@ void Backend::downloadSelectedDialog() {
     m_picker->pickDownloadTarget(QUrl::fromLocalFile(QDir(dir).filePath(name)));
 }
 
-void Backend::downloadDocument(const QString &docId, const QString &destPath, bool launchSketch) {
+void Backend::downloadDocument(const QString &docId, const QString &destPath) {
     clearError();
     if (!m_authenticated || docId.isEmpty())
         return;
@@ -577,7 +878,7 @@ void Backend::downloadDocument(const QString &docId, const QString &destPath, bo
     auto *locker = new QEventLoopLocker();
     beginBusy();
     QNetworkReply *reply = m_nam->get(req);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, locker, destPath, launchSketch] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, locker, destPath] {
         delete locker;
         endBusy();
         const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -597,22 +898,8 @@ void Backend::downloadDocument(const QString &docId, const QString &destPath, bo
             setError(tr("Could not save PDF: %1").arg(out.errorString()));
             return;
         }
-
-        if (launchSketch) {
-            launchSketchWithFile(destPath);
-        } else {
-            setStatus(tr("Saved %1").arg(QFileInfo(destPath).fileName()));
-        }
+        setStatus(tr("Saved %1").arg(QFileInfo(destPath).fileName()));
     });
-}
-
-void Backend::annotateSelectedInSketch() {
-    const QVariantMap item = selectedItem();
-    if (item.isEmpty() || item.value(QStringLiteral("isFolder")).toBool())
-        return;
-    const QString docId = item.value(QStringLiteral("id")).toString();
-    const QString tempPdf = m_tempDir.filePath(docId + QStringLiteral(".pdf"));
-    downloadDocument(docId, tempPdf, true);
 }
 
 void Backend::deleteSelected() {
@@ -629,7 +916,7 @@ void Backend::deleteSelected() {
 
     beginBusy();
     QNetworkReply *reply = m_nam->deleteResource(req);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, name] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, name, docId] {
         endBusy();
         const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QNetworkReply::NetworkError err = reply->error();
@@ -640,6 +927,7 @@ void Backend::deleteSelected() {
             setError(tr("Delete failed: %1").arg(errStr));
             return;
         }
+        m_previewPdfCache.remove(docId);
         setStatus(tr("Deleted %1").arg(name));
         refresh();
     });
@@ -669,7 +957,6 @@ void Backend::requestPairingCode() {
             return;
         }
 
-        // rmfakecloud returns a JSON-quoted string (e.g. "abcd1234").
         const QJsonDocument doc = QJsonDocument::fromJson(payload);
         QString parsed = doc.isObject() ? doc.object().value(QStringLiteral("code")).toString()
                                         : QString::fromUtf8(payload).trimmed();
@@ -705,7 +992,6 @@ void Backend::refreshStream() {
     QNetworkRequest req(QUrl(m_streamUrl + QStringLiteral("/screenshot")));
     QNetworkReply *reply = m_nam->get(req);
 
-    // goMarkableStream commonly uses a self-signed certificate on private/Tailscale networks.
     connect(reply, &QNetworkReply::sslErrors, reply, [reply](const QList<QSslError> &errors) {
         reply->ignoreSslErrors(errors);
     });
@@ -747,29 +1033,45 @@ void Backend::copyStreamImage() {
     }
 }
 
-void Backend::annotateStreamInSketch() {
-    if (m_streamLocalPath.isEmpty())
-        return;
-    launchSketchWithFile(m_streamLocalPath);
-}
-
-void Backend::launchSketchWithFile(const QString &filePath) {
-    const QString sketchBin = QStandardPaths::findExecutable(QStringLiteral("sketch"));
-    if (sketchBin.isEmpty()) {
-        setError(tr("Install sketch to annotate documents."));
-        return;
-    }
-    if (!QProcess::startDetached(sketchBin, {filePath})) {
-        setError(tr("Could not launch sketch."));
-        return;
-    }
-    setStatus(tr("Opened in Sketch"));
-}
-
 void Backend::loadDemoData() {
+    m_demoMode = true;
     m_serverUrl = QStringLiteral("https://rmfakecloud.example.ts.net:8443");
     m_username = QStringLiteral("alex");
     m_authenticated = true;
+
+    // Synthesize a crisp demo document preview page for non-personal README screenshots.
+    QImage page(620, 820, QImage::Format_ARGB32);
+    page.fill(QColor(QStringLiteral("#fbfaf6")));
+    {
+        QPainter p(&page);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(QPen(QColor(QStringLiteral("#1f2937")), 2));
+        p.drawLine(48, 92, 572, 92);
+        p.setFont(QFont(QStringLiteral("sans-serif"), 22, QFont::Bold));
+        p.drawText(48, 72, QStringLiteral("Systems Design Notes"));
+        p.setPen(QColor(QStringLiteral("#4b5563")));
+        p.setFont(QFont(QStringLiteral("sans-serif"), 12));
+        p.drawText(48, 126, QStringLiteral("Page 1 of 4  ·  Synced notebook preview"));
+        p.setPen(QPen(QColor(QStringLiteral("#2563eb")), 2.5));
+        p.drawRoundedRect(64, 180, 180, 84, 8, 8);
+        p.drawRoundedRect(376, 180, 180, 84, 8, 8);
+        p.drawLine(244, 222, 376, 222);
+        p.setPen(QColor(QStringLiteral("#111827")));
+        p.setFont(QFont(QStringLiteral("sans-serif"), 13, QFont::DemiBold));
+        p.drawText(QRect(64, 180, 180, 84), Qt::AlignCenter, QStringLiteral("Tablet Client"));
+        p.drawText(QRect(376, 180, 180, 84), Qt::AlignCenter, QStringLiteral("rmfakecloud"));
+        p.setPen(QColor(QStringLiteral("#cbd5e1")));
+        for (int y = 330; y <= 720; y += 36)
+            p.drawLine(48, y, 572, y);
+    }
+    const QString demoPng = m_tempDir.filePath(QStringLiteral("demo-preview.png"));
+    if (page.save(demoPng, "PNG")) {
+        m_previewPngCache.insert(QStringLiteral("d-4:1"), demoPng);
+        m_previewPageCounts.insert(QStringLiteral("d-4"), 4);
+        m_previewPngCache.insert(QStringLiteral("d-3:1"), demoPng);
+        m_previewPageCounts.insert(QStringLiteral("d-3"), 2);
+    }
+
     const QByteArray demoJson = R"({
       "Entries": [
         {
@@ -791,7 +1093,7 @@ void Backend::loadDemoData() {
           ]
         },
         {"id": "d-3", "name": "Weekly Scratchpad", "type": "notebook", "size": 112400, "lastModified": "2026-04-11T08:05:00Z"},
-        {"id": "d-4", "name": "Sunday Crossword Pack", "type": "pdf", "size": 1279048, "lastModified": "2026-04-11T07:30:00Z"}
+        {"id": "d-4", "name": "Systems Design Notes", "type": "pdf", "size": 1279048, "lastModified": "2026-04-11T07:30:00Z"}
       ]
     })";
     parseDocumentTree(demoJson);

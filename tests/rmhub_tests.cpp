@@ -268,6 +268,17 @@ private slots:
         QFile f(pdfOut);
         QVERIFY(f.open(QIODevice::ReadOnly));
         QVERIFY(f.readAll().startsWith("%PDF-1.4"));
+
+        // Drag-and-drop upload via uploadUrls
+        backend.uploadUrls({QUrl::fromLocalFile(pdfOut)});
+        QTRY_COMPARE(cloud.uploads, 1);
+
+        // Session is cached on disk (0600) so a fresh Backend auto-connects without re-login.
+        QVERIFY(QFileInfo::exists(dir.filePath("session")));
+        FakeFilePicker picker2;
+        Backend restored(dir.path(), &picker2);
+        QVERIFY(restored.authenticated());
+        QTRY_COMPARE(restored.visibleItems().size(), 2);
     }
 
     void themeFallsBack() {
@@ -404,17 +415,18 @@ private slots:
         QTest::keyClick(window, Qt::Key_Down);
         QCOMPARE(backend.selectedIndex(), 1);
 
-        // Help popup opens on '?' and closes on Escape
-        auto *help = window->findChild<QObject *>("help");
+        // Help overlay opens on '?' and closes on Escape
+        auto *help = item(window->contentItem(), "help");
+        QVERIFY(help);
         QTest::keyClick(window, '?');
-        QTRY_VERIFY(help->property("opened").toBool());
+        QTRY_VERIFY(help->property("visible").toBool());
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!help->property("visible").toBool());
 
-        // Mode toggle M switches to Live Mirror
-        QTest::keyClick(window, Qt::Key_M);
+        // Mode toggle 2 / 1 switches between Library and full-window Live Mirror
+        QTest::keyClick(window, Qt::Key_2);
         QCOMPARE(window->property("mode").toInt(), 1);
-        QTest::keyClick(window, Qt::Key_M);
+        QTest::keyClick(window, Qt::Key_1);
         QCOMPARE(window->property("mode").toInt(), 0);
 
         // Upload shortcut U invokes injected FilePicker
