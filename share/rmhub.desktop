@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=rmHub
+Name[da]=rmHub
+Comment=Browse, sync, and mirror your rmfakecloud tablet library
+Comment[da]=Gennemse, synkronisér og spejl dit rmfakecloud-bibliotek
+Exec=rmhub
+Icon=rmhub
+Terminal=false
+Categories=Office;Utility;
